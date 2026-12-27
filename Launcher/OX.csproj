@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>OX</AssemblyName>
+    <Product>OX Launcher</Product>
+    <Version>1.0.0</Version>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>https://api.nuget.org/v3/index.json</RestoreSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="OXReceiptSHA256" Value="$(OXReceiptSHA256)" />
+    <None Update="HELP.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
