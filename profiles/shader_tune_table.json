@@ -1,0 +1,33 @@
+{
+  "shaders": {
+    "adc5c689b0552cc2": {
+      "byte_loop": true,
+      "early_counts": true,
+      "mesh_fold": "Off"
+    },
+    "64ea0f3428db6a24": {
+      "licm_mode": "Off",
+      "sink_lca": "CbvOnly",
+      "load_vec_span": 0
+    },
+    "df4b2c7798c14c90": {
+      "byte_loop": true,
+      "early_counts": true,
+      "mesh_fold": "Off"
+    },
+    "d9fcb8a4425fc59b": {
+      "licm_mode": "Off",
+      "sink_lca": "CbvOnly",
+      "load_vec_span": 0
+    },
+    "89a622617919c92a": {
+      "byte_loop": true,
+      "early_counts": true,
+      "pressure_hoist": false
+    },
+    "6539386abadf88c7": {
+      "demand_sink": "ExitLoadsOnly",
+      "load_vec_span": 192
+    }
+  }
+}
