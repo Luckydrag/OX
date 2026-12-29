@@ -24,6 +24,7 @@
 !/engine/engine.lock.json
 !/engine/runtime.lock.json
 !/engine/LMB-0.8.1-to-OX-S27.patch
+!/engine/OX-S27-to-S29.patch
 !/profiles/shader_tune_table.json
 !/.github/
 !/.github/FUNDING.yml
