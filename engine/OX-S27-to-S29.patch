@@ -1,0 +1,853 @@
+OX contributors, 2026-12-28. SPDX-License-Identifier: GPL-3.0-only
+Apply on top of the community base patch. See docs/SOURCES.md.
+
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 6da8d5287ace15696597bcff6b5e606412f67345..6517647ec9c9cabde24b7d92304bc079721d5746 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -149,6 +149,8 @@ pub(crate) struct HostHeap {
+     /// Presence fixes the allocation mode for the entire lifetime of the heap.
+     fast_pool: Option<v2_fast::AtomicSlotPool>,
+     r4_tier3_tables: bool,
++    // Coarse low-water mark, for pressure reports only, never for ownership.
++    s28_free_band: std::sync::atomic::AtomicU32,
+     /// How many dynamic slots are free (changed under `next`'s lock): with
+     /// fewer than a taker needs, the search is not made.
+     free: std::sync::atomic::AtomicU32,
+@@ -938,6 +940,19 @@ const SINGLES: u32 = 1 << 17;
+ /// (`super::stage`), past the single slots.
+ const STAGED: u32 = 1 << 18;
+ 
++// The title range, its null descriptor and the final shader clamp cannot move.
++// Rebalance the private tail when Tier 3 table support is already enabled.
++// Plane descriptors remain outside both allocators. Stage blocks have 256 slots.
++const S28_EXTRA: u32 = 1 << 16;
++const _: () = assert!(S28_EXTRA < STAGED && (STAGED - S28_EXTRA) % 256 == 0);
++
++fn s28_partition(planes: bool, expanded: bool) -> (u32, Option<u32>, u32, u32) {
++    let extra = if expanded { S28_EXTRA } else { 0 };
++    let (dynamic, ring) = split_singles(planes);
++    (dynamic + extra, ring.map(|r| r + extra), SINGLES + extra, STAGED - extra)
++}
++
++
+ fn split_singles(planes: bool) -> (u32, Option<u32>) {
+     if planes {
+         let handed_out = SINGLES - crate::host::PLANE_VIEWS;
+@@ -1114,15 +1129,32 @@ impl HostHeap {
+         let strides = table("element strides by view heap slot");
+         let shifts = table("raw view shifts by view heap slot")
+             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
++        let fast = !sampler && v2_fast::enabled();
++        // Mixed SRV/UAV tables in space4 use DESCRIPTORS_VOLATILE.
++        // Tier 3 permits gaps only where the shader has no declared access.
++        let r4_tier3_tables = fast && std::env::var("LARP_R4_TABLES").as_deref() == Ok("1") && {
++            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++            // SAFETY: matching options structure and byte count, valid device.
++            let ok = unsafe { host.device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32
++            ) }.is_ok() && opts.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3;
++            tracing::info!(tier3=ok, "R4: descriptor pressure protection");
++            ok
++        };
+         // A view heap: [0, count) the title's, `title_null` null, the single
+         // slots, the staged views, null to the end.
++        let expanded = r4_tier3_tables && std::env::var("LARP_R4_TABLE_RESERVE").as_deref() != Ok("0");
++        let (available, ring_offset, singles, staged) =
++            s28_partition(crate::perf_flags::plane_main_heap(), expanded);
+         let (dynamic, dynamic_base, planes) = if sampler {
+             (0, count, 0)
+         } else {
+             let end = if null == 0 { count } else { title_end(size) };
+-            let (dynamic, ring) = split_singles(crate::perf_flags::plane_main_heap());
+-            (dynamic, end + 1, ring.map_or(0, |at| end + 1 + at))
++            (available, end + 1, ring_offset.map_or(0, |at| end + 1 + at))
+         };
++        if r4_tier3_tables {
++            tracing::info!(expanded, dynamic, staged, dynamic_base, planes, "S28: descriptor partition");
++        }
+         let ring = (planes != 0).then(|| {
+             crate::host::PlaneRing::new(
+                 heap.clone(),
+@@ -1133,7 +1165,7 @@ impl HostHeap {
+         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+         // The dynamic slots that are never handed out.
+         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+-        let fast_pool = (!sampler && dynamic != 0 && v2_fast::enabled()).then(|| {
++        let fast_pool = (fast && dynamic != 0).then(|| {
+             let pool = v2_fast::AtomicSlotPool::new(dynamic);
+             let fixed = fixed.min(dynamic);
+             if fixed != 0 {
+@@ -1141,17 +1173,6 @@ impl HostHeap {
+             }
+             pool
+         });
+-        // Mixed SRV/UAV tables in space4 use DESCRIPTORS_VOLATILE.
+-        // Tier 3 permits gaps only where the shader has no declared access.
+-        let r4_tier3_tables = fast_pool.is_some() && std::env::var("LARP_R4_TABLES").as_deref() == Ok("1") && {
+-            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+-            // SAFETY: matching options structure and byte count, valid device.
+-            let ok = unsafe { host.device.CheckFeatureSupport(
+-                D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32
+-            ) }.is_ok() && opts.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3;
+-            tracing::info!(tier3=ok, dynamic, "R4: descriptor pressure protection");
+-            ok
+-        };
+         let mode = descriptor_stripes_mode();
+         let stripes = Stripes::new(count as usize, mode);
+         static NEXT_HEAP: AtomicU64 = AtomicU64::new(1);
+@@ -1200,6 +1221,7 @@ impl HostHeap {
+             })),
+             fast_pool,
+             r4_tier3_tables,
++            s28_free_band: std::sync::atomic::AtomicU32::new(dynamic / 8192),
+             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
+@@ -1230,9 +1252,9 @@ impl HostHeap {
+         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
+         if !sampler {
+             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
++            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + singles, staged, shifts);
+             #[cfg(feature = "diagnostics")]
+-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
++            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + singles, slots_end]);
+             #[cfg(feature = "diagnostics")]
+             crate::loopreport::show(&h, dynamic_base);
+         }
+@@ -1687,6 +1709,13 @@ impl HostHeap {
+         self.r4_tier3_tables && self.fast_pool.as_ref().is_some_and(|p| p.free() < self.dynamic / 3)
+     }
+ 
++    #[cold]
++    fn s28_pressure_report(&self, free: u32, band: u32) {
++        if band < self.s28_free_band.fetch_min(band, Ordering::Relaxed) {
++            tracing::info!(free, capacity=self.dynamic, "S28: dynamic descriptor low water");
++        }
++    }
++
+     /// Keep the full register offsets, but leave unreferenced trailing
+     /// SRVs available to other tables. The caller owns both spans until
+     /// retirement and releases them separately through the normal path.
+@@ -1720,7 +1749,15 @@ impl HostHeap {
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+         let found = if let Some(pool) = &self.fast_pool {
+-            pool.alloc(n)
++            let at = if self.r4_tier3_tables { pool.alloc_table(n) } else { pool.alloc(n) };
++            if self.r4_tier3_tables && n >= 4 {
++                let free = pool.free();
++                let band = free / 8192;
++                if band < self.s28_free_band.load(Ordering::Relaxed) {
++                    self.s28_pressure_report(free, band);
++                }
++            }
++            at
+         } else {
+             self.dynamic_locked(n)
+         };
+@@ -1735,7 +1772,17 @@ impl HostHeap {
+             Some(self.dynamic_base + first)
+         } else {
+             static ONCE: std::sync::Once = std::sync::Once::new();
+-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
++            if self.r4_tier3_tables {
++                // Log once per burst (the periodic report resets the sample counter).
++                if crate::draw::S28_ALLOC_MISS.fetch_add(1, Ordering::Relaxed) == 0
++                    && let Some(pool) = &self.fast_pool
++                {
++                    tracing::warn!(n, free=pool.free(), largest=pool.s28_longest_free(),
++                        capacity=self.dynamic, "S28: dynamic descriptor request failed");
++                }
++            } else {
++                ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
++            }
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+             None
+@@ -7049,6 +7096,118 @@ mod tests {
+         assert!(others[..3].iter().all(View::is_buffer));
+     }
+ 
++    #[test]
++    fn s28_packed_tail_keeps_full_blocks_and_unclaimed_neighbours() {
++        let pool = v2_fast::AtomicSlotPool::new(2048);
++        let prefix = pool.alloc(1024).unwrap();
++        let mut spans = Vec::new();
++        for i in 0..21 {
++            let at = pool.alloc_table(48).expect("21 x 48 fit in 1024 consecutive slots");
++            assert_eq!(at, 1024 + i * 48);
++            spans.push(at);
++        }
++        assert_eq!(pool.free(), 16);
++        assert!(pool.alloc_table(48).is_none());
++        for at in spans.into_iter().rev() {
++            assert_eq!(pool.release_with(at,48, |_| unreachable!()),48);
++        }
++        assert_eq!(pool.release_with(prefix,1024, |_| unreachable!()),1024);
++        assert_eq!(pool.s28_longest_free(),2048);
++    }
++
++    #[test]
++    fn s28_parallel_tails_preserve_ownership() {
++        use std::sync::atomic::AtomicBool;
++        let pool = v2_fast::AtomicSlotPool::new(16384);
++        assert_eq!(pool.alloc(8192),Some(0));
++        let owners: Vec<_> = (0..16384).map(|p| AtomicBool::new(p < 8192)).collect();
++        let barrier = std::sync::Barrier::new(8);
++        std::thread::scope(|scope| {
++            for id in 0..8 {
++                let (pool,owners,barrier) = (&pool,&owners,&barrier);
++                scope.spawn(move || {
++                    barrier.wait();
++                    for i in 0..1500 {
++                        let n = 33 + (id + i) % 31;
++                        let at = pool.alloc_table(n).expect("bounded concurrent working set");
++                        for own in &owners[at as usize..(at+n) as usize] {
++                            assert!(!own.swap(true,Ordering::AcqRel));
++                        }
++                        pool.mark_kept(at+n-1);
++                        let mut seen = 0;
++                        for own in &owners[at as usize..(at+n) as usize] {
++                            assert!(own.swap(false,Ordering::AcqRel));
++                        }
++                        assert_eq!(pool.release_with(at,n,|slot|{ assert_eq!(slot,at+n-1); seen+=1; }),n);
++                        assert_eq!(seen,1);
++                    }
++                });
++            }
++        });
++        assert_eq!(pool.free(),8192);
++        assert_eq!(pool.s28_longest_free(),8192);
++    }
++
++    #[test]
++    fn s28_partitions_keep_title_clamp_stage_alignment_and_plane_ring() {
++        for size in [PORTABLE_VIEWS, UNCAPPED_VIEWS] {
++            for planes in [false, true] {
++                for expanded in [false, true] {
++                    let (count, ring, singles, staged) = s28_partition(planes, expanded);
++                    let base = title_end(size) + 1;
++                    assert_eq!(singles + staged, SINGLES + STAGED);
++                    assert_eq!(base + singles + staged, size - 1);
++                    assert!(staged >= 196608 && staged.is_multiple_of(256));
++                    assert_eq!(ring, planes.then_some(count));
++                    assert_eq!(count + if planes { crate::host::PLANE_VIEWS } else { 0 }, singles);
++                    if !expanded { assert_eq!(split_singles(planes), (count, ring)); }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn s28_dense_then_compute_burst_and_retirement() {
++        // Observed request sizes, not a reconstruction of command list lifetimes.
++        for reserve in [false, true] {
++            let (count, _, _, _) = s28_partition(true, reserve);
++            let pool = v2_fast::AtomicSlotPool::new(count);
++            let baseline = s28_partition(true, false).0;
++            assert_eq!(pool.alloc(1), Some(0));
++            let prefix = pool.alloc(baseline - 1).unwrap();
++            let requests = [55,50,44,52,49,47,44,58,20,20,12,21,14,14,15,15];
++            let mut used = Vec::new();
++            for n in requests.into_iter().cycle().take(if reserve { 1342 } else { 1 }) {
++                let at = if reserve { pool.alloc_table(n) } else { pool.alloc(n) };
++                if !reserve { assert_eq!(at, None); break; }
++                let index = at.expect("additional contiguous space");
++                assert!(index >= baseline && index + n <= count);
++                used.push((index, n));
++            }
++            used.sort_unstable();
++            assert!(used.windows(2).all(|a| a[0].0 + a[0].1 <= a[1].0));
++            for (p,n) in used { assert_eq!(pool.release_with(p,n, |_| unreachable!()), n); }
++            assert_eq!(pool.release_with(prefix,baseline-1, |_| unreachable!()),baseline-1);
++            assert_eq!(pool.free(), count - 1);
++            assert_eq!(pool.s28_longest_free(), count - 1);
++        }
++    }
++
++    #[test]
++    fn s28_fragmentation_and_padding_are_distinct_from_exhaustion() {
++        let pool = v2_fast::AtomicSlotPool::new(149);
++        assert_eq!(pool.s28_longest_free(), 149);
++        assert_eq!(pool.alloc(149), Some(0));
++        assert_eq!(pool.s28_longest_free(), 0);
++        for at in [0,55,110] { pool.release_with(at,36, |_| unreachable!()); }
++        assert_eq!(pool.free(),108);
++        assert_eq!(pool.s28_longest_free(),36);
++        assert_eq!(pool.alloc(55),None);
++        pool.release_with(36,19, |_| unreachable!());
++        assert_eq!(pool.s28_longest_free(),91);
++        assert!(pool.alloc(55).is_some());
++    }
++
+     #[test]
+     fn plane_views_are_carved_from_the_end_of_the_single_slots() {
+         assert_eq!(split_singles(false), (SINGLES, None));
+@@ -7071,11 +7230,13 @@ mod tests {
+         .expect("a host view heap");
+         let (ring_cpu, ring_gpu) = heap.plane_ring().expect("plane views in the heap").handles();
+         let planes = ((ring_cpu - heap.cpu(0).ptr) / heap.step as usize) as u32;
+-        assert_eq!(planes, heap.dynamic_base + SINGLES - crate::host::PLANE_VIEWS);
+-        assert_eq!(heap.dynamic + crate::host::PLANE_VIEWS, SINGLES);
++        let singles = heap.dynamic + crate::host::PLANE_VIEWS;
++        assert!(singles == SINGLES || (heap.r4_tier3_tables && singles == SINGLES + S28_EXTRA));
++        assert_eq!(planes, heap.dynamic_base + singles - crate::host::PLANE_VIEWS);
++        assert_eq!(planes, heap.dynamic_base + heap.dynamic);
+         let size = unsafe { heap.heap.GetDesc() }.NumDescriptors;
+         assert!(planes > title_end(size), "past the title's slots and their null");
+-        assert_eq!(planes + crate::host::PLANE_VIEWS, heap.dynamic_base + SINGLES, "ends right before staged_base = dynamic_base + SINGLES");
++        assert_eq!(planes + crate::host::PLANE_VIEWS, heap.dynamic_base + singles, "ends right before staged_base");
+         assert_eq!((ring_cpu, ring_gpu), (heap.cpu(planes).ptr, heap.gpu_handle(planes).ptr));
+         let (mut n, mut taken) = (4096u32, 0u32);
+         while n > 0 {
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index d861b6d447bb3f46c89b70a63b0a09f5f76c555e..69868f27ee52daabc73298db86fe666bb04c453a 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -2847,6 +2847,9 @@ impl Mine {
+                 });
+                 return None;
+             }
++            if heap.slots < (1 << 18) && (first == 0 || (first + BLOCK).is_multiple_of(16384)) {
++                tracing::info!(issued=first+BLOCK, capacity=heap.slots, "S28: staged descriptor high water");
++            }
+             self.slots.extend(first..first + BLOCK);
+         }
+         self.slots.pop()
+diff --git a/crates/larp-gpu/src/descriptor/v2_fast.rs b/crates/larp-gpu/src/descriptor/v2_fast.rs
+index 15f515d0b71ca980891f9705825d686854c78c6b..cd7d7b6abe5412e0b80f689701842bbf097ef974 100644
+--- a/crates/larp-gpu/src/descriptor/v2_fast.rs
++++ b/crates/larp-gpu/src/descriptor/v2_fast.rs
+@@ -130,6 +130,63 @@ impl AtomicSlotPool {
+         if free <= self.total { free } else { 0 }
+     }
+ 
++    /// With dense space4 tables, a 48-slot allocation in each 64-bit word
++    /// leaves an unusable 16-slot tail. Try joining a tail to the next word
++    /// before skipping it. Single descriptors and the legacy path are untouched.
++    #[inline]
++    pub(crate) fn alloc_table(&self, n: u32) -> Option<u32> {
++        if (33..64).contains(&n) && self.free() <= self.total / 2 {
++            let w = self.cursor.0.load(Relaxed) as usize % self.bits.len();
++            if let Some(at) = self.try_tail(w, n) {
++                return Some(at);
++            }
++        }
++        self.alloc(n)
++    }
++
++    fn try_tail(&self, w: usize, n: u32) -> Option<u32> {
++        let right = self.bits.get(w + 1)?;
++        let left = &self.bits[w];
++        let before = left.load(Relaxed);
++        let suffix = before.leading_zeros();
++        if suffix == 0 || suffix >= n || before.trailing_ones() != 64 - suffix {
++            return None;
++        }
++        let mask = low_bits(n - suffix);
++        let next = right.load(Relaxed);
++        if next & mask != 0 {
++            return None;
++        }
++        // Only a solid occupied prefix precedes this tail. An older owner's
++        // subsequent release may change that prefix; never restore its bits.
++        left.compare_exchange(before, u64::MAX, Acquire, Relaxed).ok()?;
++        if right.compare_exchange(next, next | mask, Acquire, Relaxed).is_err() {
++            left.fetch_and(before, Release);
++            return None;
++        }
++        self.claimed(n, w, true);
++        Some((w as u32 + 1) * 64 - suffix)
++    }
++
++    /// Diagnostic snapshot only. Concurrent releases may change it at any time.
++    #[cold]
++    pub(crate) fn s28_longest_free(&self) -> u32 {
++        let (mut run, mut longest) = (0, 0);
++        for word in &self.bits {
++            let bits = word.load(Relaxed);
++            for bit in 0..64 {
++                // Padding bits start claimed and cannot be returned by release_with.
++                if bits & (1u64 << bit) == 0 {
++                    run += 1;
++                    longest = longest.max(run);
++                } else {
++                    run = 0;
++                }
++            }
++        }
++        longest
++    }
++
+     pub(crate) fn alloc(&self, n: u32) -> Option<u32> {
+         if n == 0 || n > self.total {
+             return None;
+diff --git a/crates/larp-gpu/src/dlss/mask_combine.rs b/crates/larp-gpu/src/dlss/mask_combine.rs
+index d9b26bdd6049cdc18cf191197c4b99e23a3ea98b..e90760f2ff4190fe0fc69ba48bf078d619ed8928 100644
+--- a/crates/larp-gpu/src/dlss/mask_combine.rs
++++ b/crates/larp-gpu/src/dlss/mask_combine.rs
+@@ -277,6 +277,41 @@ float3 receiver_lighting(uint2 q, float3 rgb, float rz, float y, out uint saved)
+             // No extension at moving edges, coloured lenses or silhouettes.
+             amt = lerp(amt,min(0.89,historyWeight+0.115)*trust,planeTrust);
+             amt *= smoothstep(9.0,12.0,z)*(1.0-smoothstep(120.0,190.0,z));
++#ifdef S29_CONTACT
++            // A stationary receiver can brighten as an occluder moves away.
++            // Release old darkness only next to moving, nearer geometry.
++            // Do not change static foliage, distant shore, or lens history.
++            [branch] if (z < 76.0 && change > 0.035 && mu > prevY && amt > 0.0 &&
++                         q.x >= 4u && q.y >= 4u && q.x+4u < width && q.y+4u < height)
++            {
++                float contact = 0.0;
++                [unroll] for (int k = 0; k < 4; ++k)
++                {
++                    int2 offset = int2(k == 0 ? 4 : k == 1 ? -4 : 0,
++                                       k == 2 ? 4 : k == 3 ? -4 : 0);
++                    int2 tap = int2(q) + offset;
++                    float td = far_depth.Load(int3(tap,0));
++                    // Upper cutoff excludes silhouettes on another depth layer.
++                    // Predict the receiver at the actual four-pixel tap.
++                    // On an inclined road, comparing with the centre depth
++                    // alone can mistake the road itself for the occluder.
++                    float surface = rz;
++#ifdef R4_PLANE
++                    surface += dot(gradZ, float2(offset));
++#endif
++                    float gap = (td-surface)/max(surface,1e-8);
++                    [branch] if (gap > 0.012 && gap < 0.55)
++                    {
++                        float2 relative = far_mv.Load(int3(tap,0))*motionScale - flow;
++                        float motion2 = dot(relative, relative);
++                        if (isfinite(motion2))
++                            contact = max(contact, smoothstep(0.06,0.64,motion2)
++                                * smoothstep(0.012,0.050,gap) * (1.0-smoothstep(0.28,0.55,gap)));
++                    }
++                }
++                amt *= 1.0-contact*smoothstep(0.035,0.09,change)*(1.0-smoothstep(50.0,76.0,z));
++            }
++#endif
+ #endif
+ #ifdef R4_QUIET_NEAR
+             // Preserve real changes of light, reset at depth discontinuities
+@@ -1230,6 +1265,11 @@ pub(super) fn source() -> String {
+             FIRST.call_once(|| tracing::info!("S17 receiver: guarded scalar shading to 190 m"));
+         }
+         let body = shade_plane_source(body, shade_plane);
++        let body = if shade_plane && std::env::var("LARP_R4_S29_CONTACT").as_deref() == Ok("1") {
++            static NOTICE: std::sync::Once = std::sync::Once::new();
++            NOTICE.call_once(|| tracing::info!("S29: contact shadow history rejection"));
++            format!("#define S29_CONTACT 1\n{body}")
++        } else { body };
+         let body = shade_precision_source(
+             body,
+             shade_plane,
+@@ -3243,6 +3283,33 @@ fn r4_dusk_ceiling_compiles_inside_existing_panel_and_wave_lanes() {
+ }
+ 
+ #[cfg(test)]
++#[test]
++fn s29_contact_rejects_the_pavement_as_its_own_occluder() {
++    let z = 0.008f32;
++    let slope = z * 0.011;
++    let projected = z + slope * 4.0;
++    let eligible = |d: f32, reference: f32| {
++        let gap = (d - reference) / reference.max(1e-8);
++        gap > 0.012 && gap < 0.55
++    };
++    assert!(eligible(projected, z));
++    assert!(!eligible(projected, projected));
++    assert!(eligible(projected * 1.18, projected));
++    assert!(!eligible(projected * 1.80, projected));
++    assert!(!eligible(projected * 0.90, projected));
++}
++
++#[cfg(test)]
++#[test]
++fn s29_contact_both_receiver_formats_compile_with_existing_bindings() {
++    for precision in [Some("0"), Some("1")] {
++        let body = panel_source(coast_source("distant",local_source(LocalMode::Guard)),true);
++        let guarded = shade_precision_source(shade_plane_source(body, true), true, precision);
++        let code = format!("#define S29_CONTACT 1\n#define R4_CEILING 1\n{guarded}");
++        crate::host::compile(&code, s!("larp_dlss_mask_combine"), s!("cs_5_1")).unwrap();
++    }
++}
++
+ #[test]
+ fn r4_dusk_shade_plane_compiles_without_changing_lens_or_far_bindings() {
+     let code = panel_source(coast_source("distant",local_source(LocalMode::Guard)),true);
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 3302a4b4f353e0045e90cc37b9395d8a58bd42c1..eb66325b1e73c5ab78b898f555a40ea500c22084 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -33,13 +33,16 @@ mod water;
+ static R4_TABLE_SPLITS: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static R4_TABLE_RESCUED: AtomicU64 = AtomicU64::new(0);
+ static R4_TABLE_FAILURES: AtomicU64 = AtomicU64::new(0);
++pub(crate) static S28_ALLOC_MISS: AtomicU64 = AtomicU64::new(0);
+ 
+ pub(crate) fn r4_table_report() {
+     let split = R4_TABLE_SPLITS.swap(0, Ordering::Relaxed);
+     let rescued = R4_TABLE_RESCUED.swap(0, Ordering::Relaxed);
+     let missed = R4_TABLE_FAILURES.swap(0, Ordering::Relaxed);
+-    if split | rescued | missed != 0 {
+-        tracing::info!(split, rescued, missed, "R4: space4 tables since last report");
++    // Includes non-space4 requests and retries. Do not add these to missed.
++    let no_run = S28_ALLOC_MISS.swap(0, Ordering::Relaxed);
++    if split | rescued | missed | no_run != 0 {
++        tracing::info!(split, rescued, missed, no_run, "R4: space4 tables since last report");
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 113f669e6b0acb65009358ea9d4ef5f1705ecfb3..3ac5408b24423cfd557df210589ed37c331afc31 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -172,6 +172,25 @@ static STARTUP_OVERRIDE_INIT: std::sync::Once = std::sync::Once::new();
+ /// Foreground focus state of the presentation window (`true` by default so
+ /// headless / automated runs never throttle unless `LARP_UNFOCUSED_FPS > 0`).
+ static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
++
++// Uncapped startup menus can consume a core while the driver builds PSOs.
++// This transient floor never changes the title, F10 or background settings.
++static S29_PRE_WORLD: AtomicBool = AtomicBool::new(false);
++
++#[inline]
++fn s29_before_world(interval: Duration, armed: bool) -> Duration {
++    if armed { interval.max(Duration::from_nanos(8_333_334)) } else { interval }
++}
++
++#[test]
++fn s29_menu_limit_preserves_slower_caps_and_releases_at_world_entry() {
++    let fast = Duration::from_millis(1);
++    let background = Duration::from_micros(33_333);
++    assert_eq!(s29_before_world(fast, true), Duration::from_nanos(8_333_334));
++    assert_eq!(s29_before_world(fast, false), fast);
++    assert_eq!(s29_before_world(background, true), background);
++    assert_eq!(s29_before_world(background, false), background);
++}
+ /// Optional FPS cap in microseconds while unfocused (`LARP_UNFOCUSED_FPS`;
+ /// `0` = disabled by default).
+ static UNFOCUSED_CAP_US: AtomicU64 = AtomicU64::new(0);
+@@ -500,7 +519,7 @@ fn held_to_vblanks(interval: Duration) -> Duration {
+ 
+ #[inline]
+ fn paced(title: Duration) -> Duration {
+-    with_override(title_with_focus(title))
++    s29_before_world(with_override(title_with_focus(title)), S29_PRE_WORLD.load(Ordering::Acquire))
+ }
+ 
+ #[inline]
+@@ -638,6 +657,10 @@ pub fn heal_window_focus() {
+ 
+ fn ensure_startup_override_initialized() {
+     STARTUP_OVERRIDE_INIT.call_once(|| {
++        if std::env::var("LARP_R4_S29_MENU").as_deref() == Ok("1") && !crate::world_entered() {
++            S29_PRE_WORLD.store(true, Ordering::Release);
++            tracing::info!("S29: startup pacing armed until first world frame");
++        }
+         if let Some(fps) = parse_env_fps(std::env::var("LARP_FRAME_RATE").ok().as_deref()) {
+             let us = fps_to_interval_us(fps);
+             STARTUP_OVERRIDE_US.store(us, Ordering::Release);
+@@ -779,6 +802,13 @@ fn last(kind: u32) -> &'static AtomicU64 {
+ /// let the next one end on the same tick), the wait, and the interval used for both.
+ fn next_tick(kind: u32) -> Tick {
+     ensure_inputs_initialized();
++    // Use the ordinary live rate-change path. It rebases the tick clock
++    // under its lock, so old deadlines cannot leak into the first drive.
++    if S29_PRE_WORLD.load(Ordering::Relaxed) && crate::world_entered()
++        && commit(|| S29_PRE_WORLD.swap(false, Ordering::AcqRel))
++    {
++        tracing::info!("S29: startup pacing released, using player cadence");
++    }
+     let mut guard = clock();
+     let now = Instant::now();
+     let c = guard.get_or_insert_with(|| Clock::new(now, fallback_title(), 0, 1));
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 934ad2ad29c7defe820bcb13a87caacaeee4f015..b4951138bab910270c94e5524aa0740bcf4d4b3c 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -2313,6 +2313,28 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
+     })
+ }
+ 
++// An incomplete promotion cannot become the base of another delta.
++// Inspired by Suspect Classic v3's mip recovery. Keep the queue's newest
++// target and every committed texture unchanged until the last writer exits.
++fn s29_retry_from_visible(r: &mut Record, abandoned: u32) {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !r.changes.is_empty() || r.target != abandoned || !r.shown_whole {
++        return;
++    }
++    let Some((visible, ..)) = r.shown.as_ref() else { return };
++    if *visible == abandoned || !*ENABLED.get_or_init(||
++        std::env::var("LARP_R4_S29_RETRY").as_deref() != Ok("0")
++    ) {
++        return;
++    }
++    r.target = *visible;
++    static REPAIRS: AtomicU64 = AtomicU64::new(0);
++    let repaired = REPAIRS.fetch_add(1, Relaxed) + 1;
++    if repaired.is_power_of_two() {
++        tracing::info!(repaired, abandoned, visible = *visible, "S29: retry MIP from visible base");
++    }
++}
++
+ /// Completes `r`'s changes that are complete, oldest first: each only once
+ /// the one before it is.
+ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+@@ -2336,7 +2358,10 @@ fn complete(
+     c: Change,
+     show: impl FnOnce(u64, [u32; 14], u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+ ) {
+-    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
++    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else {
++        s29_retry_from_visible(r, c.first);
++        return;
++    };
+     if c.found {
+         let Some(name) = c.name else { return };
+         // The texture it shows already: the change's hold is let go.
+@@ -2412,6 +2437,7 @@ fn complete(
+     // Preserve the complete source for later retained copies if this
+     // growth missed a level or slice. Initial 2D uploads can still show.
+     if (three_d || r.shown_whole) && (!whole || c.first >= layout.desc.mips) {
++        s29_retry_from_visible(r, c.first);
+         return;
+     }
+     let mut ops = Vec::new();
+@@ -2488,6 +2514,52 @@ mod recovery_tests {
+         complete(store, HANDLE, r, change, |_, _, _, _, _, ops| assert!(ops.is_empty()));
+     }
+ 
++    #[test]
++    fn s29_retry_replays_missing_levels_and_keeps_newer_intent() {
++        for slices in [1, 2] {
++            for next in [1, 2] {
++                for queued in [false, true] {
++                    let mut r = texture(slices);
++                    let mut store = Store::default();
++                    let end = levels_of(&r);
++                    let fill = |from: u32, to: u32| (from..to)
++                        .flat_map(move |m| (0..slices).map(move |s| (m, s)));
++                    open_change(&mut store, &mut r, 4, (4, end));
++                    r.changes[0].done.extend(fill(4, end));
++                    publish(&mut store, &mut r);
++                    let old = r.shown.as_ref().unwrap().2.clone();
++                    open_change(&mut store, &mut r, 2, (2, 4));
++                    r.changes[0].done.extend(fill(2, 4));
++                    r.changes[0].done.remove(&(3, slices-1));
++                    if queued {
++                        open_change(&mut store, &mut r, next, (next, 2));
++                    }
++                    let rejected = r.changes.pop_front().unwrap();
++                    complete(&mut store, HANDLE, &mut r, rejected, |_,_,_,_,_,_| panic!("partial promotion"));
++                    assert!(r.shown_whole && Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
++                    if queued {
++                        assert_eq!(r.target, next);
++                        let stale = r.changes.pop_front().unwrap();
++                        complete(&mut store, HANDLE, &mut r, stale, |_,_,_,_,_,_| panic!("hole after queue"));
++                    }
++                    let delta = level_delta(&r, next);
++                    assert_eq!(delta, (next, 4));
++                    open_change(&mut store, &mut r, next, delta);
++                    r.changes[0].done.extend(fill(next, 4));
++                    let retry = r.changes.pop_front().unwrap();
++                    let mut shown = false;
++                    complete(&mut store, HANDLE, &mut r, retry, |_,_,level,_,_,ops| {
++                        assert_eq!(level, next);
++                        assert!(!ops.is_empty());
++                        shown = true;
++                    });
++                    assert!(shown && r.shown_whole);
++                    assert_eq!(r.shown.as_ref().unwrap().0, next);
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn a_full_in_place_read_repairs_an_incomplete_or_coarser_texture() {
+         for (slices, partial) in [(1, true), (2, true), (1, false)] {
+diff --git a/crates/larp-gpu/src/rrraw/guides/water.rs b/crates/larp-gpu/src/rrraw/guides/water.rs
+index 941f1580f17c5ca3a1382ca012c7794dd1272a74..cdc262337ddaf523cbaf6ed074759a3b9cbf93f2 100644
+--- a/crates/larp-gpu/src/rrraw/guides/water.rs
++++ b/crates/larp-gpu/src/rrraw/guides/water.rs
+@@ -35,10 +35,12 @@ fn pass() -> Result<&'static ComputePass, &'static str> {
+     }
+     let edges = std::env::var("LARP_R4_EDGE_RAYS").as_deref() == Ok("1");
+     let span = edges && std::env::var("LARP_R4_RAY_SPAN").as_deref() == Ok("1");
+-    tracing::info!(edges, span, "R4 water guide selection");
++    let wave = span && std::env::var("LARP_R4_S29_WAVE").as_deref() == Ok("1");
++    tracing::info!(edges, span, wave, "R4 water guide selection");
+     if edges {
+         let prefix = if span { "#define R4_RAY_SPAN 1\n" } else { "" };
+-        let helpers = format!("{prefix}#define R4_EDGE_RAYS 1\n{SURFACE}");
++        let slope = if wave { "#define S29_WAVE 1\n" } else { "" };
++        let helpers = format!("{slope}{prefix}#define R4_EDGE_RAYS 1\n{SURFACE}");
+         cached_pass(&PASS, ROOT, &helpers, SOURCE)
+     } else {
+         cached_pass(&PASS, ROOT, SURFACE, SOURCE)
+@@ -267,6 +269,19 @@ void main(uint3 id : SV_DispatchThreadID) {
+             separation += 6.0 * dz;
+ #ifdef R4_RAY_SPAN
+             if (separation >= best || !water_connected(int2(id.xy), at, water_depth)) continue;
++#ifdef S29_WAVE
++            // Rank valid donors on this sheet by slope as well as range.
++            // A rough surface tolerates more divergence. Pick ONE real hit:
++            // mixing distances from two reflections can create a phantom surface.
++            float4 donor = water_in[at];
++            uint3 bytes = uint3(round(saturate(donor.rgb) * 255.0));
++            float3 tapN = unpack_normal(bytes.x | (bytes.y << 8u) | (bytes.z << 16u), false);
++            float alignment = dot(n, tapN);
++            if (!isfinite(alignment)) continue;
++            float diff = saturate(1.0 - alignment);
++            float gloss = 1.0 - roughness;
++            separation += min(3.0, diff * (4.0 + 10.0 * gloss));
++#endif
+ #endif
+ #endif
+             if (separation < best) {
+@@ -600,6 +615,25 @@ mod tests {
+         assert_eq!(hits[0], blocked);
+     }
+ 
++    #[test]
++    fn s29_water_prefers_aligned_donor_but_never_overrides_an_observed_hit() {
++        let on = ["LARP_R4_EDGE_RAYS","LARP_R4_RAY_SPAN","LARP_R4_S29_WAVE"]
++            .iter().all(|k| std::env::var(k).as_deref() == Ok("1"));
++        let wet = [0xff, 0xf7, 0xbf, 31];
++        let other = [0x00, 0xf8, 0x7f, 31];
++        let probe = |row: [[u8; 4]; 3], rays: [u16; 3]| {
++            decoded_depths(&row, None, 0., true, &[0.52;3], &rays).1[1]
++        };
++        let rays = [0x4000, 0, 0x4400];
++        let reference = probe([wet;3], rays);
++        assert!(reference == 0x4000 || reference == 0x4400);
++        let row = if reference == 0x4000 { [other,wet,wet] } else { [wet,wet,other] };
++        let expected = if reference == 0x4000 { 0x4400 } else { 0x4000 };
++        assert_eq!(probe(row, rays), if on { expected } else { reference });
++        assert_eq!(probe(row,[0x4000,0x4200,0x4400]),0x4200);
++        assert_eq!(probe(row,[0;3]),0);
++    }
++
+     #[test]
+     fn r4_water_holes_reject_occluded_and_unrelated_donors() {
+         let wet = [[0xff, 0xf7, 0xbf, 31]; 2];
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index d4f40772fba1517b8307a1ff37977b5f10b9f69b..f085814c1a5ecd72b710f67cb7a4784b0cd96b8b 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -1144,6 +1144,16 @@ fn feed_override(tv: Option<tune_table::ShaderTuneVec>, f: &mut Feed) -> bool {
+     true
+ }
+ 
++/// The 16-entry light ranking table is local to this exact compute program.
++/// See LarpSandwich PR 1 (r3d), Polka v1.1.8-native, emit/by_hash.rs.
++/// Toggle the translation and its durable cache key together.
++pub(super) const S29_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
++pub(super) fn s29_lights(h: u64) -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    h == S29_CLASSIFIER &&
++        *ENABLED.get_or_init(|| std::env::var("LARP_R4_S29_TILES").as_deref() == Ok("1"))
++}
++
+ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
+     let Ok(c) = Container::parse(container) else {
+         return NO_RULES;
+@@ -1151,6 +1161,10 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
+     let h = hash(&c);
+     let mut f = Feed(blake3::Hasher::new());
+     let mut any = false;
++    if s29_lights(h) {
++        f.bytes(b"OX/S29/tile-overflow/v1");
++        any = true;
++    }
+     // [`CODE`], by the code of the program `translate` builds from
+     // (`NativeProgram::patched_code`), on this host
+     let program = super::translated_program(&c).ok();
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ea769a2c20c542e58c03fb4db6b75c3fb1257dd1..5df7b218ef5d3272718462f3029e3f02ab319c57 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -887,7 +887,51 @@ enum Judged {
+     Unsure,
+ }
+ 
++/// A valid rank uses the original predicates. Lanes beyond the sixteenth
++/// light have no stored weight. Classify them at the lowest nonempty rate
++/// rather than using a cleared mask as an atlas address. State is private to
++/// one shader translation, including concurrent prewarming.
++#[derive(Default)]
++struct S29Tile {
++    ranked: Option<V>,
++    sites: u8,
++}
++
++impl S29Tile {
++    // (offset in the classifier, instruction guard, comparison for a light
++    // without a weight). The first predicate admits the fallback lanes.
++    const SITES: [(usize, &'static str, bool); 7] = [
++        (0x255c, "v_cmp_gt_i32", true),
++        (0x2714, "v_cmpx_gt_f32", true),
++        (0x2720, "v_cmp_gt_f32", true),
++        (0x2734, "v_cmp_gt_f32", true),
++        (0x2754, "v_cmp_ge_f32", false),
++        (0x275c, "v_cmp_gt_f32", false),
++        (0x2764, "v_cmp_lt_f32", false),
++    ];
++
++    fn classify(&mut self, s: &mut Shader, block: usize, inst: &Inst, original: V) -> Result<V, Why> {
++        let Some(idx) = Self::SITES.iter().position(|row| row.0 == inst.machine.offset) else {
++            return Ok(original);
++        };
++        let (_, opcode, unranked) = Self::SITES[idx];
++        if opcode != inst.name() {
++            return Err("unrecognized S29 light predicate");
++        }
++        self.sites |= 1 << idx;
++        let fallback = s.m.bool(unranked);
++        if idx == 0 {
++            self.ranked = Some(original);
++            Ok(fallback)
++        } else {
++            let valid = self.ranked.ok_or("S29 light rank has not been computed")?;
++            Ok(s.m.select(block, valid, original, fallback))
++        }
++    }
++}
++
+ struct Lower<'a> {
++    s29_tile: Option<S29Tile>,
+     raw: rr_raw::Sites,
+     s: Shader,
+     load_plan: LoadPlan,
+@@ -6461,6 +6505,7 @@ impl<'a> Lower<'a> {
+             fold_next: HashMap::default(),
+             abort: None,
+             rules: super::by_hash::current(),
++            s29_tile: super::by_hash::s29_lights(super::by_hash::current_hash()).then(S29Tile::default),
+             raw: rr_raw::Sites::current(),
+             meets: Vec::new(),
+             every: &fixed.every,
+@@ -7195,6 +7240,9 @@ impl<'a> Lower<'a> {
+             e.half = false;
+         }
+         self.raw.verify()?;
++        if self.s29_tile.as_ref().is_some_and(|tile| tile.sites != 0x7f) {
++            return Err(unsupported(0, "incomplete S29 light classifier"));
++        }
+         let mesh_shape = self.mesh_shape_now();
+         if LANE_PAIRS.get() {
+             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+@@ -18669,6 +18717,10 @@ impl<'a> Lower<'a> {
+             _ => return Err(inst.name()),
+         };
+         let r = self.raw_compare(inst, r)?;
++        let r = match &mut self.s29_tile {
++            Some(tile) => tile.classify(&mut self.s, self.cur, inst, r)?,
++            None => r,
++        };
+         self.lane_bits_for(inst, r);
+         Ok(())
+     }

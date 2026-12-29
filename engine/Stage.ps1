@@ -19,7 +19,7 @@ if($out.StartsWith([IO.Path]::GetFullPath("$here\..")+'\',[StringComparison]::Or
 if((Get-FileHash -LiteralPath $zip).Hash -ne $assets.sha256){throw 'Expected the original full LarpMoreBetter-0.8.1.zip'}
 $evidence=Get-Content -LiteralPath "$Work\result.json" -Raw|ConvertFrom-Json -AsHashtable
 $exe="$Work\out\x86_64-pc-windows-msvc\release\larp.exe"
-if($evidence.patch -ne $lock.patch -or $evidence.upstream -ne $lock.commit -or
+if($evidence.basePatch -ne $lock.basePatch -or $evidence.patch -ne $lock.patch -or $evidence.upstream -ne $lock.commit -or
    $evidence.exe -ne (Get-FileHash -LiteralPath $exe).Hash){throw 'Engine or build receipt mismatch'}
 $private="$out\R4"
 $dest="$private\release-r4"
@@ -53,4 +53,12 @@ $project="$here\..\Launcher\OX.csproj"
 if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$out\OX.exe")){throw 'Launcher failed to build'}
 foreach($doc in 'LICENSE','README.md'){Copy-Item -LiteralPath "$here\..\$doc" -Destination $out}
 Copy-Item -LiteralPath "$Work\src\CREDITS.md" -Destination $out
-Write-Output "OX S27 Community built in $out with $($hashes.Count) files checked. Receipt $pin"
+# Only our launcher and the verified local engine are executable programs.
+$allowed=@("$out\OX.exe","$dest\bin\larp.exe")
+foreach($file in Get-ChildItem -LiteralPath $out -File -Recurse -Force) {
+    if($file.Extension -in '.inf','.sys','.cat','.msi','.cab','.msix','.msu' -or
+       ($file.Extension -eq '.exe' -and $file.FullName -notin $allowed)) {
+        throw "Unexpected installer or driver component in output: $($file.Name)"
+    }
+}
+Write-Output "OX S29 Community built in $out with $($hashes.Count) files checked. Receipt $pin"

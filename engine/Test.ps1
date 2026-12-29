@@ -60,8 +60,14 @@ try {
     $env:LARP_R4_EDGE_RAYS='1'
     $env:LARP_R4_COMPACT_YIELD='1'
     $env:LARP_HOST_OFFLOCK_PREP='1'
+    foreach($flag in 'S29_MENU','S29_TILES','S29_WAVE','S29_CONTACT','S29_RETRY','TABLE_RESERVE','SHADE_PLANE','SHADE_PRECISION') {
+        [Environment]::SetEnvironmentVariable("LARP_R4_$flag",'1','Process')
+    }
+    $shaderArgs=@('test','-p','larp-shader','--lib')+$argsBuild
+    & cargo @shaderArgs -- s29 rr_raw reserve_light raw_weight scoped --test-threads=1
+    if($LASTEXITCODE){throw 'Shader checks failed'}
     $testArgs=@('test','-p','larp-gpu','--lib')+$argsBuild
-    & cargo @testArgs -- legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory s27_ pending_compact static_compaction_ owned_compaction_ rrraw::guides::water:: --test-threads=1
+    & cargo @testArgs -- legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory s27_ s28_ s29_ pending_compact static_compaction_ owned_compaction_ rrraw::guides::water:: --test-threads=1
     if($LASTEXITCODE){throw 'Engine checks failed'}
     & cargo @testArgs -- --ignored offlock_prep_tests:: rt::static_compaction_hardware_tests:: pipeline::blobs::hardware_test::native_windows_compute_blob_dispatch --test-threads=1
     if($LASTEXITCODE){throw 'GPU checks failed'}

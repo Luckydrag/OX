@@ -25,7 +25,9 @@ function Assert-Hash([string]$File, [string]$Expected) {
         throw "SHA-256 mismatch for $File"
     }
 }
-$patch = Join-Path $here 'LMB-0.8.1-to-OX-S27.patch'
+$basePatch = Join-Path $here 'LMB-0.8.1-to-OX-S27.patch'
+$patch = Join-Path $here 'OX-S27-to-S29.patch'
+Assert-Hash $basePatch $pin.basePatch
 Assert-Hash $patch $pin.patch
 if (Test-Path -LiteralPath $tree) { throw 'Work must be a NEW folder. Nothing is overwritten.' }
 if ($tree.StartsWith([IO.Path]::GetFullPath("$here\..")+'\',[StringComparison]::OrdinalIgnoreCase)) {throw 'Build outside the source checkout.'}
@@ -51,11 +53,13 @@ if ($LASTEXITCODE -ne 0 -or $commit -ne $pin.commit) {throw 'Unexpected upstream
 $upTree = & git @git rev-parse 'FETCH_HEAD^{tree}'
 if ($LASTEXITCODE -ne 0 -or $upTree -ne $pin.tree) {throw 'Unexpected upstream tree'}
 Invoke-Checked git ($git + @('checkout','-q','--detach',$commit))
-Invoke-Checked git ($git + @('apply','--check','--whitespace=nowarn',$patch))
-Invoke-Checked git ($git + @('apply','--whitespace=nowarn',$patch))
+foreach($delta in @($basePatch,$patch)) {
+    Invoke-Checked git ($git + @('apply','--check','--whitespace=nowarn',$delta))
+    Invoke-Checked git ($git + @('apply','--whitespace=nowarn',$delta))
+}
 foreach($key in $pin.files.Keys) { Assert-Hash "$src\$key" $pin.files[$key] }
 Assert-Hash "$src\Cargo.lock" $pin.cargo
-Write-Output "OX S27 verified $($pin.files.Count) changed sources against $commit"
+Write-Output "OX S29 verified $($pin.files.Count) changed sources against $commit"
 if ($PrepareOnly) { return }
 Push-Location -LiteralPath $src
 try {
@@ -91,6 +95,6 @@ try {
     Invoke-Checked cargo (@('build','--release','-p','larp','--bin','larp')+$argsBuild)
     $exe="$tree\out\$triplet\release\larp.exe"
     $hash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-    [ordered]@{ upstream=$commit; patch=$pin.patch; exe=$hash; msvc=$env:VCToolsVersion; sdk=$env:WindowsSDKVersion; rust=$pin.rust; sourceFiles=$pin.files.Count } | ConvertTo-Json | Set-Content -LiteralPath "$tree\result.json" -Encoding utf8
+    [ordered]@{ upstream=$commit; basePatch=$pin.basePatch; patch=$pin.patch; exe=$hash; msvc=$env:VCToolsVersion; sdk=$env:WindowsSDKVersion; rust=$pin.rust; sourceFiles=$pin.files.Count } | ConvertTo-Json | Set-Content -LiteralPath "$tree\result.json" -Encoding utf8
     Write-Output "SHA-256 $hash $exe"
 } finally { Pop-Location }
