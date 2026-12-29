@@ -28,7 +28,7 @@ internal static partial class R4
         Bin=Path.Combine(Home,@"release-r4\bin"), Engine=Path.Combine(Bin,"larp.exe"),
         Logs=Path.Combine(Root,"logs"), Saves=Path.Combine(Root,"data"), Lock=Path.Combine(Root,"launch.lock"),
         Settings=Path.Combine(Root,"settings"), GameFile=Path.Combine(Settings,"game.txt"),
-        Cache=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"OX\R4-S27-community\cache");
+        Cache=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"OX\R4-S29-community\cache");
     internal const string GameName="game_scarlett_master.exe";
     internal static string Game {get; private set;}=File.Exists(GameFile)?File.ReadAllText(GameFile).Trim():"";
     internal static bool GameReady=>Path.IsPathFullyQualified(Game)&&File.Exists(Path.Combine(Game,GameName));
@@ -40,7 +40,7 @@ internal static partial class R4
         File.WriteAllText(GameFile,path);Game=path;
     }
     internal static int Count {get;private set;}
-    internal static string Version()=>"R4 S27 Community";
+    internal static string Version()=>"R4 S29 Community";
     internal static int DriverNumber(string? raw)
     {
         if(!System.Version.TryParse(raw,out var v) || v.Build<0 || v.Revision is <0 or >9999) return 0;

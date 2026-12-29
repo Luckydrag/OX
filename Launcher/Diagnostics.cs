@@ -15,7 +15,7 @@ internal static class Diagnostics
             var adapter=R4.Detect();
             var cfg=new Profile(slot.PathName);
             var info=new{
-                launcher="OX S27 Community Preview",engine=R4.Version(),profile=slot.Title,
+                launcher="OX S29 Community Preview",engine=R4.Version(),profile=slot.Title,
                 system=Environment.OSVersion.Version.ToString(),threads=Environment.ProcessorCount,
                 gpu=adapter.Name,vram_bytes=adapter.Bytes,budget_mib=slot.Lite?R4.Slot.CardMiB:"auto",
                 graphics=Field.All.Where(f=>cfg.Values.ContainsKey(f.Key)&&f.Values.Contains(cfg.Values[f.Key]))
@@ -67,7 +67,7 @@ internal static class Diagnostics
                 using var writer=new StreamWriter(zip.CreateEntry(name,CompressionLevel.Fastest).Open());
                 writer.Write(text);
             }
-            Put("session.json",JsonSerializer.Serialize(new{release="OX S27 Community Preview",record.Start,record.End,record.Exit,snapshot=DateTimeOffset.Now}));
+            Put("session.json",JsonSerializer.Serialize(new{release="OX S29 Community Preview",record.Start,record.End,record.Exit,snapshot=DateTimeOffset.Now}));
             int count=0;
             foreach(string name in new[]{"graphics.json","performance.csv","stderr.log","stdout.log","compiler.log","diagnostics.log"}){
                 string source=Path.Combine(record.Folder,name);

@@ -107,7 +107,7 @@ internal static class SaveImport
         using var guard=new FileStream(R4.Lock,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
         string dest=Target;
         if(Inside(source.PathName,dest)||Inside(dest,source.PathName)||Directory.Exists(dest)||File.Exists(dest))
-            throw new IOException("В OX уже есть папка saves. Перезапись запрещена. Для другого прохождения установи OX в новую папку через OX-Setup.exe.");
+            throw new IOException("В OX уже есть папка saves. Перезапись запрещена. Для другого прохождения собери OX в отдельную папку по инструкции docs/BUILD.md.");
         string parent=Path.GetDirectoryName(dest)!;
         EnsureFolder(parent);
         string tmp=Path.Combine(parent,".import-"+Guid.NewGuid().ToString("N"));

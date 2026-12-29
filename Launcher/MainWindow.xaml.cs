@@ -76,6 +76,7 @@ public partial class MainWindow:Window
         Go(page);
         await VerifyFiles();
         if(page==1)Go(1);
+        if(GuideVisible)ShowGuide(guideStep);
     }
 
     readonly bool trial;
@@ -126,12 +127,20 @@ public partial class MainWindow:Window
         InitProfiles();
         Loaded+=async (_,_)=>{
             if(trial){await VerifyUI();return;}
-            if((!R4.GameReady||!SaveImport.Ready)&&!R4.Busy())await Setup();else await VerifyFiles();
+            await FirstScreen();
             timer.Tick+=async (_,_)=>await RefreshBusy();
             timer.Start();
         };
         Closing+=ClosingWindow;
-        PreviewKeyDown+=(_,e)=>{if(e.Key==Key.Escape&&page!=0)Go(0);};
+        GuideScroll.ScrollChanged+=(_,_)=>MoreBelow.Visibility=
+            GuideScroll.ScrollableHeight-GuideScroll.VerticalOffset>2?Visibility.Visible:Visibility.Collapsed;
+        PreviewKeyDown+=GuideKeys;
+    }
+    async Task FirstScreen(){
+        if((!R4.GameReady||!SaveImport.Ready)&&!R4.Busy()){
+            State();
+            ShowGuide(R4.GameReady?2:0);
+        }else await VerifyFiles();
     }
     void ClosingWindow(object? s,CancelEventArgs e)
     {
@@ -144,7 +153,11 @@ public partial class MainWindow:Window
     void Minimize(object s,RoutedEventArgs e)=>WindowState=WindowState.Minimized;
     void Quit(object s,RoutedEventArgs e)=>Close();
     void Graphics(object s,RoutedEventArgs e){group=1;Go(1);}
-    void Navigate(object s,RoutedEventArgs e)=>Go(Array.IndexOf(tabs,(Button)s));
+    void Navigate(object s,RoutedEventArgs e){
+        if(GuideVisible)CloseGuide();
+        if(returnToGuide){returnToGuide=false;GuideTab.Content="Инструкция";}
+        Go(Array.IndexOf(tabs,(Button)s));
+    }
     void Previous(object s,RoutedEventArgs e)=>BackgroundAt(slide+1,true);
     void Next(object s,RoutedEventArgs e)=>BackgroundAt(slide+1,true);
     void BackgroundAt(int id,bool persist)
@@ -238,6 +251,7 @@ public partial class MainWindow:Window
                 if(!busy && profile?.Dirty!=true)Reload();
                 State();
                 if(page!=0)Go(page);
+                if(GuideVisible&&guideStep is 1 or 2)ShowGuide(guideStep);
             }
         } catch {busy=true;State();}
         finally{probing=false;}
@@ -256,7 +270,7 @@ public partial class MainWindow:Window
     async void Play(object s,RoutedEventArgs e)
     {
         if(trial||cleaning||checking||busy||launching)return;
-        if(!R4.GameReady||!SaveImport.Ready){await Setup();return;}
+        if(!R4.GameReady||!SaveImport.Ready){ShowGuide(R4.GameReady?2:1);return;}
         if(!verified){await VerifyFiles();if(!verified)Go(2);return;}
         if(profile?.Dirty==true){Go(1);Notice.Text="Сначала сохрани или отмени изменения.";return;}
         if(R4.Busy()){busy=true;State();return;}
@@ -277,7 +291,7 @@ public partial class MainWindow:Window
         if(target<0 || target>=tabs.Length)return;
         if(target==1 && page!=1 && profile?.Dirty!=true)Reload();
         page=target;
-        for(int i=0;i<tabs.Length;i++)tabs[i].Tag=page==i?"active":null;
+        for(int i=0;i<tabs.Length;i++)tabs[i].Tag=!GuideVisible&&page==i?"active":null;
         HomePage.Visibility=page==0?Visibility.Visible:Visibility.Collapsed;
         Inner.Visibility=page==0?Visibility.Collapsed:Visibility.Visible;
         if(page==1)SettingsPage();
@@ -378,7 +392,7 @@ public partial class MainWindow:Window
         MenuItem("Перенести сохранения","\uE896",async ()=>await Setup(false,true),false);
         MenuItem("Где сохранения?","\uE897",SaveHelp,false);
         MenuItem("Очистить кэш VODKA","\uE74D",CleanVodka,false);
-        MenuItem("Как пользоваться","\uE8A5",()=>Process.Start(new ProcessStartInfo(Path.Combine(R4.Root,"HELP.txt")){UseShellExecute=true}),false);
+        MenuItem("Как пользоваться","\uE8A5",()=>ShowGuide(0),false);
         string info=verified?$"Проверено файлов: {R4.Count}":checking?"Проверка…":"Ждёт проверки";
         Row("Файлы движка",Text(info,15,verified?"#00846F":"#355D9C",true),version);
         Row("Драйвер",Text(adapter.DriverCode > 0 ? $"{adapter.DriverCode/100}.{adapter.DriverCode%100:00}" : "Не определён"),
@@ -486,26 +500,31 @@ public partial class MainWindow:Window
             Require(profile!.Encode().SequenceEqual(original),"Потеря параметров");
             var cmdX=R4.Command(new(false),path);
             var cmdS=R4.Command(new(true),path);
-            foreach (var feature in new[]{"LARP_R4_INDIRECT_MESH", "LARP_R4_COMPACT_YIELD"})
-                Require(cmdX.Environment[feature]=="1" && cmdS.Environment[feature]=="1", "Профили S27 / "+feature);
+            foreach (var feature in new[]{"LARP_R4_INDIRECT_MESH", "LARP_R4_COMPACT_YIELD", "LARP_R4_S29_MENU", "LARP_R4_S29_RETRY"})
+                Require(cmdX.Environment[feature]=="1" && cmdS.Environment[feature]=="1", "Профили S29 / "+feature);
+            foreach (var feature in new[]{"LARP_R4_TABLE_RESERVE","LARP_R4_S29_CONTACT","LARP_R4_S29_WAVE","LARP_R4_S29_TILES"})
+                Require(cmdX.Environment[feature]=="1" && cmdS.Environment[feature]=="0", "Профили S29 / "+feature);
+            Require(R4.NextPollMs("id=2,3 seen=10 assigned=4 active=10 failed=0")==30000 &&
+                    R4.NextPollMs("id=2,3 seen=10 assigned=0 active=9 failed=1")==4200 &&
+                    R4.NextPollMs("id=2,3 seen=3 assigned=0 active=3 failed=0")==4200, "Интервал проверки потоков");
             Require(!cmdX.Environment.ContainsKey("LARP_REFLEX_SLEEP") && !cmdS.Environment.ContainsKey("LARP_REFLEX_SLEEP"),"Ожидание Reflex");
-            Require(cmdX.Environment["LARP_LOCAL_SHADOW_ISOLATION"]=="observe" && !cmdS.Environment.ContainsKey("LARP_LOCAL_SHADOW_ISOLATION"),"Профили S27 / LARP_LOCAL_SHADOW_ISOLATION");
-            Require(cmdX.Environment["LARP_R4_EARLY_MODELS"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_EARLY_MODELS"),"Профили S27 / LARP_R4_EARLY_MODELS");
-            Require(cmdX.Environment["LARP_R4_CONTINUITY"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_CONTINUITY"),"Профили S27 / LARP_R4_CONTINUITY");
-            Require(cmdX.Environment["LARP_R4_RAY_SPAN"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_RAY_SPAN"),"Профили S27 / LARP_R4_RAY_SPAN");
-            Require(cmdX.Environment["LARP_R4_SHADE_PRECISION"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SHADE_PRECISION"),"Профили S27 / LARP_R4_SHADE_PRECISION");
-            Require(cmdX.Environment["LARP_SUBMIT_SPARE_PREFILL"]=="1" && !cmdS.Environment.ContainsKey("LARP_SUBMIT_SPARE_PREFILL"),"Профили S27 / LARP_SUBMIT_SPARE_PREFILL");
-            Require(cmdX.Environment["LARP_ASYNC_METER"]=="1" && !cmdS.Environment.ContainsKey("LARP_ASYNC_METER"),"Профили S27 / LARP_ASYNC_METER");
-            Require(cmdX.Environment["LARP_R4_EDGE_RAYS"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_EDGE_RAYS"),"Профили S27 / LARP_R4_EDGE_RAYS");
-            Require(cmdX.Environment["LARP_R4_KEPT"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_KEPT"),"Профили S27 / LARP_R4_KEPT");
-            Require(cmdX.Environment["LARP_R4_SHADE_PLANE"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SHADE_PLANE"),"Профили S27 / LARP_R4_SHADE_PLANE");
-            Require(cmdX.Environment["LARP_R4_SOFT_LOD"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SOFT_LOD"),"Профили S27 / LARP_R4_SOFT_LOD");
-            Require(cmdX.Environment["LARP_R4_SPARE"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SPARE"),"Профили S27 / LARP_R4_SPARE");
-            Require(cmdX.Environment["LARP_REAP_ASSIST"]=="1" && !cmdS.Environment.ContainsKey("LARP_REAP_ASSIST"),"Профили S27 / LARP_REAP_ASSIST");
-            Require(cmdX.Environment["LARP_RR_RAW"]=="1" && !cmdS.Environment.ContainsKey("LARP_RR_RAW"),"Профили S27 / LARP_RR_RAW");
-            Require(cmdX.Environment["LARP_RR_RAW_EVEN"]=="1" && !cmdS.Environment.ContainsKey("LARP_RR_RAW_EVEN"),"Профили S27 / LARP_RR_RAW_EVEN");
-            Require(cmdX.Environment["LARP_RR_RAW_LIGHT"]=="1" && !cmdS.Environment.ContainsKey("LARP_RR_RAW_LIGHT"),"Профили S27 / LARP_RR_RAW_LIGHT");
-            Require(cmdX.Environment["LARP_STREAM_SPEED_RULE"]=="soft" && !cmdS.Environment.ContainsKey("LARP_STREAM_SPEED_RULE"),"Профили S27 / LARP_STREAM_SPEED_RULE");
+            Require(cmdX.Environment["LARP_LOCAL_SHADOW_ISOLATION"]=="observe" && !cmdS.Environment.ContainsKey("LARP_LOCAL_SHADOW_ISOLATION"),"Профили S29 / LARP_LOCAL_SHADOW_ISOLATION");
+            Require(cmdX.Environment["LARP_R4_EARLY_MODELS"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_EARLY_MODELS"),"Профили S29 / LARP_R4_EARLY_MODELS");
+            Require(cmdX.Environment["LARP_R4_CONTINUITY"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_CONTINUITY"),"Профили S29 / LARP_R4_CONTINUITY");
+            Require(cmdX.Environment["LARP_R4_RAY_SPAN"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_RAY_SPAN"),"Профили S29 / LARP_R4_RAY_SPAN");
+            Require(cmdX.Environment["LARP_R4_SHADE_PRECISION"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SHADE_PRECISION"),"Профили S29 / LARP_R4_SHADE_PRECISION");
+            Require(cmdX.Environment["LARP_SUBMIT_SPARE_PREFILL"]=="1" && !cmdS.Environment.ContainsKey("LARP_SUBMIT_SPARE_PREFILL"),"Профили S29 / LARP_SUBMIT_SPARE_PREFILL");
+            Require(cmdX.Environment["LARP_ASYNC_METER"]=="1" && !cmdS.Environment.ContainsKey("LARP_ASYNC_METER"),"Профили S29 / LARP_ASYNC_METER");
+            Require(cmdX.Environment["LARP_R4_EDGE_RAYS"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_EDGE_RAYS"),"Профили S29 / LARP_R4_EDGE_RAYS");
+            Require(cmdX.Environment["LARP_R4_KEPT"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_KEPT"),"Профили S29 / LARP_R4_KEPT");
+            Require(cmdX.Environment["LARP_R4_SHADE_PLANE"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SHADE_PLANE"),"Профили S29 / LARP_R4_SHADE_PLANE");
+            Require(cmdX.Environment["LARP_R4_SOFT_LOD"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SOFT_LOD"),"Профили S29 / LARP_R4_SOFT_LOD");
+            Require(cmdX.Environment["LARP_R4_SPARE"]=="1" && !cmdS.Environment.ContainsKey("LARP_R4_SPARE"),"Профили S29 / LARP_R4_SPARE");
+            Require(cmdX.Environment["LARP_REAP_ASSIST"]=="1" && !cmdS.Environment.ContainsKey("LARP_REAP_ASSIST"),"Профили S29 / LARP_REAP_ASSIST");
+            Require(cmdX.Environment["LARP_RR_RAW"]=="1" && !cmdS.Environment.ContainsKey("LARP_RR_RAW"),"Профили S29 / LARP_RR_RAW");
+            Require(cmdX.Environment["LARP_RR_RAW_EVEN"]=="1" && !cmdS.Environment.ContainsKey("LARP_RR_RAW_EVEN"),"Профили S29 / LARP_RR_RAW_EVEN");
+            Require(cmdX.Environment["LARP_RR_RAW_LIGHT"]=="1" && !cmdS.Environment.ContainsKey("LARP_RR_RAW_LIGHT"),"Профили S29 / LARP_RR_RAW_LIGHT");
+            Require(cmdX.Environment["LARP_STREAM_SPEED_RULE"]=="soft" && !cmdS.Environment.ContainsKey("LARP_STREAM_SPEED_RULE"),"Профили S29 / LARP_STREAM_SPEED_RULE");
             Require(!cmdX.ArgumentList.Contains("--card-budget")&&cmdX.ArgumentList[4]=="series-x"&&cmdS.ArgumentList[4]=="series-s"
                  && cmdS.ArgumentList[8]=="6656"&&cmdS.Environment["LARP_ALIAS_SHARE"]=="0"
                  &&cmdS.Environment["LARP_DATA_DIR"]==R4.Saves&&cmdS.Environment["LARP_CACHE_DIR"]==R4.Cache
@@ -553,8 +572,26 @@ public partial class MainWindow:Window
             try{p.Save(guard);throw new InvalidOperationException("Запись поверх внешних правок");}catch(IOException){}
             busy=true;State();Require(!SlotBox.IsEnabled&&!Rows.IsEnabled&&!PlayButton.IsEnabled,"Блокировка игры");
             busy=false;Go(2);await Shot("system");Go(3);await Shot("journal");
+            Require(Topics.Length==13&&Field.All.All(f=>!string.IsNullOrWhiteSpace(f.Hint)),"Все пункты инструкции");
+            for(int step=0;step<Topics.Length;step++){
+                ShowGuide(step);
+                await Shot("guide-"+(step+1).ToString("00"));
+                Require(GuideVisible && GuideMenu.Children.Count==Topics.Length && GuideBody.Children.Count>2,"Шаг "+step);
+                Require(GuideTab.TranslatePoint(new Point(GuideTab.ActualWidth,0),SlotBox).X<0,"Шапка инструкции");
+                Require(GuideScroll.ScrollableWidth==0 && GuideScroll.VerticalOffset==0,"Прокрутка инструкции");
+                if(step>=6&&step<=10){
+                    int index=step-6;
+                    Require(GuideBody.Children.Count==2+2*Field.All.Count(f=>f.Group==Field.Groups[index]),"Пояснения раздела");
+                    ((Button)GuideBody.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(!GuideVisible&&returnToGuide&&page==1&&group==index,"Переход к параметрам");
+                    GuideTab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(GuideVisible&&guideStep==step,"Возврат к инструкции");
+                }
+            }
+            GuideNext.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(!GuideVisible&&page==0&&!returnToGuide,"Завершение инструкции");
             Require(Profile.Read(R4.Config).SequenceEqual(original),"Основной профиль изменился");
-            File.WriteAllText(file,$"OK files={R4.Count} fields={Field.All.Length} choices={Field.All.Sum(f=>f.Values.Length)} sessions={history.Count} profile=unchanged first=series-s 4060=verified auto=verified");
+            File.WriteAllText(file,$"OK files={R4.Count} fields={Field.All.Length} choices={Field.All.Sum(f=>f.Values.Length)} sessions={history.Count} profile=unchanged guide=13 first=series-s 4060=verified auto=verified");
             Application.Current.Shutdown(0);
         } catch(Exception ex){ File.WriteAllText(file,ex.ToString());Application.Current.Shutdown(1); }
     }

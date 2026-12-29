@@ -19,6 +19,14 @@ internal static partial class R4
         foreach(var (k,v) in Options)env[k]=v;
         env["LARP_R4_INDIRECT_MESH"]="1";
         env["LARP_R4_COMPACT_YIELD"]="1";
+        env["LARP_R4_S29_MENU"]="1";
+        env["LARP_R4_S29_RETRY"]="1";
+        // Explicit zeroes keep the 8 GiB profile independent of engine defaults.
+        string extended=slot.Lite?"0":"1";
+        env["LARP_R4_TABLE_RESERVE"]=extended;
+        env["LARP_R4_S29_CONTACT"]=extended;
+        env["LARP_R4_S29_WAVE"]=extended;
+        env["LARP_R4_S29_TILES"]=extended;
         if(!slot.Lite){
             env["LARP_LOCAL_SHADOW_ISOLATION"]="observe";
             env["LARP_R4_EARLY_MODELS"]="1";
@@ -93,6 +101,8 @@ internal static partial class R4
         if(!System.Runtime.Intrinsics.X86.Avx2.IsSupported)throw new IOException("Этому движку нужен процессор с поддержкой AVX2.");
         Count=files.Count;
     });
+    internal static int NextPollMs(string line) =>
+        Regex.IsMatch(line,@"\bseen=10 assigned=\d+ active=10 failed=0\z") ? 30000 : 4200;
     static async Task TrackCompiler(Process p,Task exit,string log){
         try {
             var pool=R4CompilerPlacement.EfficiencySets();
@@ -100,12 +110,14 @@ internal static partial class R4
             bool ready=false;
             string previous="";
             using var input=new StreamReader(new FileStream(Path.Combine(log,"stderr.log"),FileMode.Open,FileAccess.Read,FileShare.ReadWrite));
-            while(await Task.WhenAny(exit,Task.Delay(4200))!=exit){
+            int interval=4200;
+            while(await Task.WhenAny(exit,Task.Delay(interval))!=exit){
                 if(!ready && !(await input.ReadToEndAsync()).Contains("DLSS: feature made render"))continue;
                 ready=true;
                 p.Refresh();
                 var line=R4CompilerPlacement.Place(p,pool[^1]);
                 if(previous!=line)File.AppendAllText(Path.Combine(log,"compiler.log"),line+Environment.NewLine);
+                interval=NextPollMs(line);
                 previous=line;
             }
         } catch { /* Optional, only supported on some processors. */ }
